@@ -1,0 +1,9 @@
+*.dll
+*.exe
+*.o
+*.log
+*.jsonl
+*.bin
+*.html
+__pycache__/
+.hpa_addon_backup/
