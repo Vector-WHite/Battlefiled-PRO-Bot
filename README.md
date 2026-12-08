@@ -1,79 +1,103 @@
-# BF1BOT HPA* 寻路重置 & 多 Bot 性能优化插件（Overlay Addon）
+# Battlefield PRO Bot
 
-本项目是基于上游 Hook 项目 **`bf1_bot-Optimize-0.5.21`** 的**增量覆盖插件**：你只需先下载原版 Hook 项目，再下载本插件覆盖并调用原项目的 `proxy/build.ps1` 构建，即可编译出包含全新 HPA\* 底层寻路与 253 人性能优化的 `dinput8.dll`。
+基于上游 Hook 框架 **`bf1_bot-Optimize-0.5.21`** 打造的《战地 1》离线 Bot 全面增强插件（增量覆盖包），覆盖底层寻路、精英 AI 战斗与战术机动、团队协同、智能避障、大兵团性能优化以及战局回放可视化。
 
-> 本仓库仅包含新增与改动的文件，不重新分发原版 Hook 项目与游戏本体文件。
-
----
-
-## 核心特性
-
-- **HPA\* 分层导航图**：后台线程自动构建 2.5D 6 层 `32×32` Chunk + Portal 抽象图，彻底解决大地图（如法欧堡 `624×700`）撞穿 60,000 节点预算罚站问题，平均单次寻路 `< 0.2 ms`。
-- **室内外双网格常驻 & 原生过滤全接入**：4 槽多网格缓存（室外主网格 + 室内精细子网格互不踢出）、完整接入原生门洞/楼梯特殊连接表、原生墙体/锁闭门洞边过滤与动态障碍排除圆柱，多目标选门洞改为精确 Dijkstra。
-- **2.5D 视线拉直 & 防高墙卡翻越**：非对称上下高度限制（向上步行 `≤1.35m`、向上翻越 `≤2.05m`，`climb_penalty=8.0`），避免 Bot 在 2.5m+ 石墙下硬翻。
-- **8m 经验走廊（`TrailGrid`）+ 玩家高价值路线**：
-  - 实走顺畅格自动微幅加权（`+0.08`），有效交火存活 `≥2.5s` 强化整条进攻走廊（`+0.35`）；
-  - **本地玩家走过的路线自动记为高价值走廊**（`+0.55 / +0.35`），友军 Bot 会主动顺着你的侧翼/真拱门跟进；
-  - 连续 `≥30s` 无交火的边缘发呆绕路自动抑制（`-0.28`），安全封顶 `[0.65×, 1.45×]` 绝不导致折返。
-- **多 Bot 性能升级（`perf_lod.inc` v2）**：三档自适应距离索敌 LOD + 4096 槽 16 路分片射线缓存 + 后台 100ms 士兵快照线程，配合 `prefer_vcache_or_pcores=all` 可大幅提升 128～253 人满员帧率。
-- **战局寻路/态势可视化工具**：附带 `overlay/tools/hpa_nav_replay.py`，开启 `hpa_nav_trace=1` 后可生成交互式 HTML5 回放（含双方防线、进攻主力箭头、高烈度区、HOT 热区与 8m 经验走廊）。
+> 本仓库仅提供增量覆盖文件与一键构建脚本，不重新分发原版 Hook 项目与游戏本体文件。
 
 ---
 
-## 使用方法（3 步开玩）
+## 核心功能一览
+
+### 1. 精英 AI（Pro Bots）系统
+- 每局自动在双方阵营中抽取一定比例的精英 Bot（带有 `-pro-` 专属名称前缀，支持常规与高强度压测两种档位）；
+- 全面增强精英 Bot 的目标锁定、转向跟枪、反应速度、点射与开镜控制、投掷物与支援技能响应，带来更接近真人的对抗压迫感。
+
+### 2. 主动战术机动与侧翼包抄
+- **主动搜敌追击**：步兵在推进途中会主动接敌并追击近距离落单目标，而非机械直奔据点；
+- **精英深度绕后**：精英 Bot 会根据实时敌我分布自动选择防守薄弱侧翼实施绕后穿插，从侧后方切入目标点；
+- **多通道分流推进**：普通 Bot 自动分散至左、中、右多条进攻路线并在据点周边自然散开，打破原版全队排成一列送头的僵硬感。
+
+### 3. 全面重置的底层寻路系统
+- **分层高速寻路**：引入全新的分层导航图架构，在后台线程自动完成建图，彻底解决大地图跨图寻路爆预算导致的原地罚站问题；
+- **室内外无缝衔接**：支持室外主网格与室内精细子网格同时常驻内存，完整适配门洞、楼梯、翻越与动态障碍过滤，多入口建筑自动挑选最近合法入口；
+- **路径平滑与防卡高墙**：对行进路线进行平滑拉直，消除机械锯齿走位，并避免 Bot 试图强行翻越物理上无法爬上的高台石墙。
+
+### 4. 经验路线学习与玩家引导
+- **实走与交火强化**：自动记录 Bot 实际顺畅通过且成功打响有效交火的通道并提升通行偏好，越打越顺畅；
+- **玩家高价值路线学习**：本地玩家走过的侧翼与穿插路线会被标记为高价值走廊，友军 Bot 会主动顺着你开辟的路线跟进；
+- **无效绕路抑制**：自动识别并抑制长时间无交火的边缘发呆绕路，减少兵力无效空转。
+
+### 5. 智能局部避障与卡死恢复
+- 步兵遇阻后支持渐进式多角度绕行与同侧贴墙记忆，消除原地左右抽搐；
+- 狭窄通道与门口支持友军自动错身让行；
+- 保留极端卡死状态下的安全重部署兜底，确保战线持续运转。
+
+### 6. 团队协同与对局规则增强
+- 增强医疗兵与支援兵的主动补给、救援与弹药箱投放响应；
+- 支持己方据点受压时的动态防守增援调度；
+- 支持玩家优先载具座位权、载具兵种占用配额、阵营武器与兵种配装权重控制，以及自定义重生节奏。
+
+### 7. 大兵团（128～253 人）多核性能优化
+- 引入自适应距离索敌分频、空间射线结果缓存与后台异步士兵状态快照，大幅降低百人以上大战场的模拟主线程开销；
+- 支持多核调度配置，显著缓解满员大战场下的模拟帧率掉帧与尖峰卡顿。
+
+### 8. 战场态势分析与可视化回放（可选）
+- 内置实时战场态势统计，可识别双方防线、进攻主力位置与方向、高烈度交火区、HOT 危险热区与经验走廊；
+- 附带独立回放生成工具（`overlay/tools/hpa_nav_replay.py`），开启调试日志后可将整局寻路与战线推移导出为交互式 HTML5 回放页面。
+
+---
+
+## 安装与构建（3 步开玩）
 
 ### 前置准备
-1. 下载原版 Hook 项目 **`bf1_bot-Optimize-0.5.21`** 并解压到本地（例如 `C:\BF1\bf1_bot-Optimize-0.5.21`）。
-2. 安装编译环境：
-   - [MSYS2](https://www.msys2.org/)（在 UCRT64 终端执行 `pacman -S mingw-w64-ucrt-x86_64-gcc`）
+1. 下载原版 Hook 项目 **`bf1_bot-Optimize-0.5.21`** 并解压到本地；
+2. 准备编译环境：
+   - [MSYS2](https://www.msys2.org/)（安装 `mingw-w64-ucrt-x86_64-gcc`）
    - Python 3（已加入系统 `PATH`）
 
 ### 一键覆盖并构建
-在本插件目录下打开 PowerShell 运行：
+在本仓库目录下打开 PowerShell 执行：
 
 ```powershell
-# 方式 1：覆盖到原 Hook 项目并自动编译 dinput8.dll
-powershell -ExecutionPolicy Bypass -File .\apply_and_build.ps1 -HookDir "C:\BF1\bf1_bot-Optimize-0.5.21"
+# 覆盖到原版 Hook 项目并自动构建 dinput8.dll
+powershell -ExecutionPolicy Bypass -File .\apply_and_build.ps1 -HookDir "原版Hook项目路径"
 
-# 方式 2：覆盖 + 编译 + 直接部署到战地 1 游戏目录
-powershell -ExecutionPolicy Bypass -File .\apply_and_build.ps1 -HookDir "C:\BF1\bf1_bot-Optimize-0.5.21" -GameDir "G:\bf\Battlefield 1"
+# 或加上 -GameDir 直接部署到战地 1 游戏根目录
+powershell -ExecutionPolicy Bypass -File .\apply_and_build.ps1 -HookDir "原版Hook项目路径" -GameDir "战地1游戏根目录"
 ```
 
-> **手动方式**：也可以直接把本仓库 `overlay\` 下的 `proxy\`、`patches\`、`tools\` 三个文件夹复制到原 Hook 项目根目录覆盖，再运行原项目的 `proxy\build.ps1`。
+> 也可以手动将 `overlay/` 目录下的文件夹直接复制到原版 Hook 项目根目录覆盖，再运行原项目的 `proxy\build.ps1` 进行构建。
 
-### 一键还原原版 Hook 项目
-脚本首次覆盖时会自动把原版被修改的文件备份到 `<HookDir>\.hpa_addon_backup\`，随时可一键还原：
+### 一键还原
+首次覆盖时脚本会自动备份原版文件，随时可还原至未修改状态：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\apply_and_build.ps1 -HookDir "C:\BF1\bf1_bot-Optimize-0.5.21" -Restore
+powershell -ExecutionPolicy Bypass -File .\apply_and_build.ps1 -HookDir "原版Hook项目路径" -Restore
 ```
 
 ---
 
-## 配置项说明（`bf1bot_tweaks.ini` `[performance]`）
+## 常用配置开关（`bf1bot_tweaks.ini`）
 
-所有新增功能均已内置合理默认值，直接开玩即可；如需微调或 A/B 对照，可在游戏目录的 `bf1bot_tweaks.ini` `[performance]` 下修改：
+所有核心增强功能均已默认开启，开发者调试导出默认关闭（不占用额外磁盘空间）。如需按需开关，可在游戏目录的 `bf1bot_tweaks.ini` `[performance]` 段中调整：
 
 ```ini
 [performance]
-enable_multibot_lod=1       ; 多 Bot 自适应 LOD + 4096 槽射线缓存
-prefer_vcache_or_pcores=all ; 128~253 人建议设为 all 释放全部 CPU 核心
-enable_hpa_nav=1            ; 1=启用 HPA* 分层寻路，0=回退原版 A*
-hpa_nav_smoothing=1         ; 2.5D 视线拉直平滑
-hpa_nav_crowd_spread=1      ; 友军轻度拥挤分流
-hpa_nav_trail=1             ; 8m 经验走廊 + 玩家高价值路线 + 长时间无交火抑制
-hpa_nav_hot=1               ; 实时 HOT 热区与双方防线/主攻态势统计（纯观测，不扣分）
-enable_foot_avoidance=1     ; 步兵局部避障与卡死恢复
-
-; 开发者可视化开关（默认关闭，不占硬盘）
-hpa_nav_trace=0             ; 改为 1 后对局生成 hpa_nav_trace.jsonl
-hpa_nav_hot_log_ms=2000     ; 态势/热区/走廊采样间隔（ms）
-dump_navgrid=0              ; 改为 1 后自动导出 navdump_*.bin
+enable_multibot_lod=1       ; 多 Bot 性能优化
+prefer_vcache_or_pcores=all ; 大战场建议设为 all 释放全部 CPU 核心
+enable_hpa_nav=1            ; 启用新版分层寻路（0=回退原版）
+hpa_nav_smoothing=1         ; 启用路径平滑
+hpa_nav_crowd_spread=1      ; 启用友军拥挤分流
+hpa_nav_trail=1             ; 启用经验走廊与玩家路线学习
+hpa_nav_hot=1               ; 启用战场态势与热区统计
+enable_foot_avoidance=1     ; 启用步兵局部避障
+hpa_nav_trace=0             ; 开发者调试：设为 1 导出回放轨迹日志
+dump_navgrid=0              ; 开发者调试：设为 1 导出地形网格数据
 ```
 
 ---
 
 ## 致谢
 
-- 上游 Hook 代理框架：`bf1_bot-Optimize-0.5.21`
+- 上游 Hook 代理项目：`bf1_bot-Optimize-0.5.21`
 - 底层离线 Bot 模组：`BF1BOT_3779779 Pre-Alpha v0.3`
