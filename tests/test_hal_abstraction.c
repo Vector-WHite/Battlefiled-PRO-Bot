@@ -10,6 +10,8 @@
 #include "bf1_hpa_nav.h"
 #include "bf1_flow_nav.h"
 #include "bf1_nav_router.h"
+#include "bf1_portals.h"
+#include "bf1_zone_map.h"
 #include "bf1_suppress.h"
 #include "hpa_nav_core.h"
 
@@ -264,6 +266,148 @@ static void test_suppress_and_nav_modes(void) {
   printf("[PASS] test_suppress_and_nav_modes\n");
 }
 
+static void test_flow_rle_disk_roundtrip(void) {
+  const int32_t N = 64 * 64 * HPA_LAYERS;
+  uint8_t *orig = (uint8_t *)malloc((size_t)N);
+  uint8_t *load = (uint8_t *)calloc((size_t)N, 1);
+  assert(orig && load);
+  memset(orig, 0xFF, (size_t)N);
+  for (int32_t i = 0; i < N; i += 6) orig[i] = (uint8_t)(i & 7);
+  orig[120] = 0xFE; /* goal */
+  orig[240] = 0x80; /* portal 0 */
+
+  const wchar_t *tmp_ff = L"build\\test_roundtrip.bf1ff";
+  assert(bf1_flow_save_rle_file(tmp_ff, orig, N, 64, 64, 120, UINT64_C(0xABCD1234), UINT64_C(0x55), 3u));
+  /* Wrong portal_version must reject stale disk cache */
+  assert(!bf1_flow_load_rle_file(tmp_ff, load, N, 64, 64, 120, UINT64_C(0xABCD1234), 4u));
+  /* Matching header must load bit-exact */
+  assert(bf1_flow_load_rle_file(tmp_ff, load, N, 64, 64, 120, UINT64_C(0xABCD1234), 3u));
+  assert(memcmp(orig, load, (size_t)N) == 0);
+  DeleteFileW(tmp_ff);
+  free(orig);
+  free(load);
+  printf("[PASS] test_flow_rle_disk_roundtrip\n");
+}
+
+static void test_custom_portal_breaks_solid_wall(void) {
+  /* Completely split 64x64 grid with an impenetrable wall at x=32 (z=0..63) */
+  const int W = 64, H = 64, N = W * H * HPA_LAYERS;
+  float   *node_y     = (float *)calloc((size_t)N, sizeof(float));
+  uint8_t *node_flags = (uint8_t *)calloc((size_t)N, 1);
+  uint8_t *walk_mask  = (uint8_t *)calloc((size_t)N, 1);
+  uint8_t *climb_mask = (uint8_t *)calloc((size_t)N, 1);
+  assert(node_y && node_flags && walk_mask && climb_mask);
+
+  for (int z = 0; z < H; ++z) {
+    for (int x = 0; x < W; ++x) {
+      if (x == 32) continue; /* solid wall across entire map */
+      int nid = (z * W + x) * HPA_LAYERS;
+      node_y[nid] = 10.0f;
+      node_flags[nid] = 1u;
+      uint8_t mask = 0;
+      for (int d = 0; d < 8; ++d) {
+        int nx = x + HPA_DX[d], nz = z + HPA_DZ[d];
+        if (nx >= 0 && nx < W && nz >= 0 && nz < H && nx != 32) mask |= (uint8_t)(1u << d);
+      }
+      walk_mask[nid] = mask;
+    }
+  }
+
+  Bf1NavGridView gv;
+  memset(&gv, 0, sizeof(gv));
+  gv.origin_x = 0.0f; gv.origin_z = 0.0f; gv.cell_size = 1.0f;
+  gv.width = W; gv.height = H;
+  gv.node_y = node_y; gv.node_flags = node_flags;
+  gv.walk_edge_mask = walk_mask; gv.climb_mask = climb_mask;
+
+  int32_t path[4096];
+  int32_t plen = 0;
+  int32_t start = (10 * W + 10) * HPA_LAYERS;
+  int32_t goal  = (10 * W + 50) * HPA_LAYERS;
+
+  /* Without portal: impossible to cross solid wall */
+  assert(!bf1_flow_nav_solve_grid_with_portals(&gv, NULL, start, goal, path, 4096, &plen));
+
+  /* Add custom doorway portal (31,10,10) <-> (33,10,10), save CSV, reload CSV, and solve! */
+  bf1_portals_init(NULL);
+  Bf1Vec3 out_p = { 31.0f, 10.0f, 10.0f };
+  Bf1Vec3 in_p  = { 33.0f, 10.0f, 10.0f };
+  assert(bf1_portals_add(&gv, out_p, in_p, true));
+
+  const wchar_t *tmp_csv = L"build\\test_portals.csv";
+  assert(bf1_portals_save_csv(tmp_csv));
+  assert(bf1_portals_load_csv(tmp_csv, &gv));
+  DeleteFileW(tmp_csv);
+
+  Bf1PortalTable pt;
+  bf1_portals_get_snapshot(&pt);
+  assert(pt.count == 1 && pt.links[0].out_node >= 0 && pt.links[0].in_node >= 0);
+
+  /* With portal: Flow Field crosses cleanly through the doorway! */
+  assert(bf1_flow_nav_solve_grid_with_portals(&gv, &pt, start, goal, path, 4096, &plen));
+  assert(plen > 20 && path[0] == start && path[plen - 1] == goal);
+
+  free(node_y); free(node_flags); free(walk_mask); free(climb_mask);
+  printf("[PASS] test_custom_portal_breaks_solid_wall (len=%d)\n", plen);
+}
+
+static void test_zone_map_indoor_outdoor_and_rle(void) {
+  const int W = 32, H = 32, N = W * H * HPA_LAYERS;
+  float   *node_y     = (float *)calloc((size_t)N, sizeof(float));
+  uint8_t *node_flags = (uint8_t *)calloc((size_t)N, 1);
+  uint8_t *walk_mask  = (uint8_t *)calloc((size_t)N, 1);
+  uint8_t *climb_mask = (uint8_t *)calloc((size_t)N, 1);
+  assert(node_y && node_flags && walk_mask && climb_mask);
+
+  /* Ground layer 0 everywhere at y=10.0; add roof layer 1 at y=14.0 over x=10..20, z=10..20 */
+  for (int z = 0; z < H; ++z) {
+    for (int x = 0; x < W; ++x) {
+      int n0 = (z * W + x) * HPA_LAYERS + 0;
+      node_y[n0] = 10.0f;
+      node_flags[n0] = 1u;
+      walk_mask[n0] = 0xFFu;
+      if (x >= 10 && x <= 20 && z >= 10 && z <= 20) {
+        int n1 = (z * W + x) * HPA_LAYERS + 1;
+        node_y[n1] = 14.0f;
+        node_flags[n1] = 1u;
+        walk_mask[n1] = 0xFFu;
+      }
+    }
+  }
+
+  Bf1NavGridView gv;
+  memset(&gv, 0, sizeof(gv));
+  gv.origin_x = 0.0f; gv.origin_z = 0.0f; gv.cell_size = 1.0f;
+  gv.width = W; gv.height = H;
+  gv.node_y = node_y; gv.node_flags = node_flags;
+  gv.walk_edge_mask = walk_mask; gv.climb_mask = climb_mask;
+
+  uint8_t *zones = (uint8_t *)calloc((size_t)N, 1);
+  uint8_t *loaded = (uint8_t *)calloc((size_t)N, 1);
+  Bf1ZoneStats st;
+  assert(bf1_zone_build_from_grid(&gv, NULL, zones, &st));
+  assert(st.indoor_nodes == 121u);   /* 11x11 under-roof ground cells */
+  assert(st.roof_nodes   == 121u);   /* 11x11 roof cells */
+  assert(st.doorway_nodes > 0u);     /* perimeter bridging indoor <-> outdoor */
+  assert((zones[(15 * W + 15) * HPA_LAYERS + 0] & BF1_ZONE_KIND_MASK) == BF1_ZONE_INDOOR);
+  assert((zones[(15 * W + 15) * HPA_LAYERS + 0] & BF1_ZONE_FLAG_HAS_CEILING) != 0);
+  assert((zones[(15 * W + 15) * HPA_LAYERS + 1] & BF1_ZONE_KIND_MASK) == BF1_ZONE_ROOF);
+  assert((zones[(2 * W + 2)   * HPA_LAYERS + 0] & BF1_ZONE_KIND_MASK) == BF1_ZONE_OUTDOOR);
+
+  const wchar_t *tmp_io = L"build\\test_zones.bf1io";
+  uint64_t mh = bf1_nav_compute_map_hash(&gv);
+  assert(bf1_zone_save_rle_file(tmp_io, zones, N, (uint32_t)W, (uint32_t)H, mh, 1u));
+  assert(!bf1_zone_load_rle_file(tmp_io, loaded, N, (uint32_t)W, (uint32_t)H, mh, 2u));
+  assert(bf1_zone_load_rle_file(tmp_io, loaded, N, (uint32_t)W, (uint32_t)H, mh, 1u));
+  assert(memcmp(zones, loaded, (size_t)N) == 0);
+  DeleteFileW(tmp_io);
+
+  free(zones); free(loaded);
+  free(node_y); free(node_flags); free(walk_mask); free(climb_mask);
+  printf("[PASS] test_zone_map_indoor_outdoor_and_rle (in=%u roof=%u door=%u)\n",
+         st.indoor_nodes, st.roof_nodes, st.doorway_nodes);
+}
+
 int main(void) {
   test_eia_hashes();
   test_hook_engine_live_rel32();
@@ -271,6 +415,9 @@ int main(void) {
   test_hpa_core_synthetic_grid();
   test_flow_field_with_wall_detour();
   test_suppress_and_nav_modes();
+  test_flow_rle_disk_roundtrip();
+  test_custom_portal_breaks_solid_wall();
+  test_zone_map_indoor_outdoor_and_rle();
   printf("ALL BF1 PRO BOT FOUNDATION TESTS PASSED\n");
   return 0;
 }

@@ -3,6 +3,7 @@
 #include <string.h>
 #include <math.h>
 #include "bf1_hal.h"
+#include "bf1_detour_nav.h"
 
 /* ================= Version-specific ModOffsets Tables ================= */
 
@@ -56,7 +57,8 @@ static const Bf1ModOffsets k_offsets_v03 = {
   .callsite_board_snap_b= 0x06cf24u,
   .fn_veh_air           = 0x08dd80u,
   .fn_veh_ground        = 0x085050u,
-  .fn_fixed_kind        = 0x0aaf40u
+  .fn_fixed_kind        = 0x0aaf40u,
+  .fn_move_steer        = 0x082420u
 };
 
 static const Bf1ModOffsets k_offsets_mod2 = {
@@ -299,6 +301,13 @@ static int32_t __fastcall detour_nav_init(Bf1Addr query, Bf1Addr filter,
     return override_ret;
   }
   if (g_mod && g_off->fn_nav_init) {
+    /* When F6 Rally is active, redirect every infantry nav_init goal straight to the human player! */
+    Bf1Vec3 rally_pt;
+    if (bf1_detour_nav_get_rally_target(query, &rally_pt)) {
+      gx = rally_pt.x;
+      gy = rally_pt.y;
+      gz = rally_pt.z;
+    }
     typedef int32_t (__fastcall *PFN_NavInit)(Bf1Addr, Bf1Addr, float, float, float, float, float, float);
     return ((PFN_NavInit)(g_mod + g_off->fn_nav_init))(query, filter, sx, sy, sz, gx, gy, gz);
   }
@@ -330,6 +339,13 @@ static int32_t __fastcall detour_veh_nav_init(Bf1Addr query, Bf1Addr filter,
     return override_ret;
   }
   if (g_mod && g_off->fn_nav_init) {
+    /* When F6 Rally is active, redirect every infantry nav_init goal straight to the human player! */
+    Bf1Vec3 rally_pt;
+    if (bf1_detour_nav_get_rally_target(query, &rally_pt)) {
+      gx = rally_pt.x;
+      gy = rally_pt.y;
+      gz = rally_pt.z;
+    }
     typedef int32_t (__fastcall *PFN_NavInit)(Bf1Addr, Bf1Addr, float, float, float, float, float, float);
     return ((PFN_NavInit)(g_mod + g_off->fn_nav_init))(query, filter, sx, sy, sz, gx, gy, gz);
   }
@@ -413,6 +429,55 @@ static uint8_t __fastcall detour_board_snapshot(Bf1Addr entity, Bf1Addr snapshot
   return ok;
 }
 
+static uint8_t __fastcall detour_move_steer(uint32_t bot_slot, const Bf1Vec3 *bot_pos,
+                                            float dt, Bf1MoveCmd *cmd) {
+  if (bf1_detour_nav_steer_bot(bot_slot, bot_pos, dt, cmd)) {
+    return 1u;
+  }
+  if (g_mod && g_off->fn_move_steer) {
+    typedef uint8_t (__fastcall *PFN_MoveSteer)(uint32_t, const Bf1Vec3 *, float, Bf1MoveCmd *);
+    return ((PFN_MoveSteer)(g_mod + g_off->fn_move_steer))(bot_slot, bot_pos, dt, cmd);
+  }
+  return 0u;
+}
+
+static uint32_t find_unique_callsite(Bf1Addr mod, uint32_t target_rva) {
+  if (!mod || !target_rva) return 0u;
+  IMAGE_DOS_HEADER dos;
+  IMAGE_NT_HEADERS64 nt;
+  if (!bf1_hal_read_mem(mod, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+      dos.e_lfanew <= 0 || dos.e_lfanew > 0x10000) {
+    return 0u;
+  }
+  if (!bf1_hal_read_mem(mod + (Bf1Addr)dos.e_lfanew, &nt, sizeof(nt)) ||
+      nt.Signature != IMAGE_NT_SIGNATURE) {
+    return 0u;
+  }
+  uint16_t nsec = nt.FileHeader.NumberOfSections;
+  if (nsec == 0 || nsec > 64) return 0u;
+  Bf1Addr sec_base = mod + (Bf1Addr)dos.e_lfanew + sizeof(DWORD) +
+                     sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader;
+  for (uint16_t s = 0; s < nsec; ++s) {
+    IMAGE_SECTION_HEADER sh;
+    if (!bf1_hal_read_mem(sec_base + (Bf1Addr)s * sizeof(sh), &sh, sizeof(sh))) continue;
+    if ((sh.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+    uint32_t va = sh.VirtualAddress;
+    uint32_t sz = sh.Misc.VirtualSize ? sh.Misc.VirtualSize : sh.SizeOfRawData;
+    if (sz < 5 || sz > 0x2000000u) continue;
+    const uint8_t *code = (const uint8_t *)(uintptr_t)(mod + (Bf1Addr)va);
+    for (uint32_t i = 0; i + 5 <= sz; ++i) {
+      if (code[i] == 0xe8u) {
+        int32_t rel = 0;
+        memcpy(&rel, code + i + 1, sizeof(rel));
+        if ((int64_t)(va + i) + 5 + (int64_t)rel == (int64_t)target_rva) {
+          return va + i;
+        }
+      }
+    }
+  }
+  return 0u;
+}
+
 bool bf1_hal_install_mod_hooks(void) {
   if (!g_mod || g_off->version == BF1_MOD_UNKNOWN) return false;
   bf1_hook_table_init(&g_mod_hooks, g_mod);
@@ -470,6 +535,14 @@ bool bf1_hal_install_mod_hooks(void) {
     bf1_hook_table_add_callsite(&g_mod_hooks, "MOD_BOARD_SNAP_B",
                                 g_off->callsite_board_snap_b, g_off->fn_vehicle_snap,
                                 (Bf1Addr)&detour_board_snapshot);
+  }
+  if (g_off->fn_move_steer) {
+    uint32_t steer_site = find_unique_callsite(g_mod, g_off->fn_move_steer);
+    if (steer_site) {
+      bf1_hook_table_add_callsite(&g_mod_hooks, "MOD_MOVE_STEER",
+                                  steer_site, g_off->fn_move_steer,
+                                  (Bf1Addr)&detour_move_steer);
+    }
   }
   if (g_mod_hooks.count == 0) return false;
   return bf1_hook_table_install_all(&g_mod_hooks);
@@ -547,8 +620,10 @@ float bf1_hal_input_read(uint32_t bot_slot, uint32_t eia_hash) {
 bool bf1_hal_input_set_view(uint32_t bot_slot, float yaw, float pitch) {
   Bf1Addr entry = bf1_hal_input_buf(bot_slot);
   if (!entry || !isfinite(yaw) || !isfinite(pitch)) return false;
-  *(float *)(entry + BF1_OFF_ENTRY_YAW)   = yaw;
-  *(float *)(entry + BF1_OFF_ENTRY_PITCH) = pitch;
+  *(uint32_t *)(entry + 0x4d0u) |= 1u;
+  *(uint8_t  *)(entry + 0x4dcu) &= 0xfcu;
+  *(float    *)(entry + BF1_OFF_ENTRY_YAW)   = yaw;
+  *(float    *)(entry + BF1_OFF_ENTRY_PITCH) = pitch;
   return true;
 }
 

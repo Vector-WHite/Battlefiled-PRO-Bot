@@ -10,7 +10,10 @@
 #include "bf1_nav_dump.h"
 #include "bf1_hpa_nav.h"
 #include "bf1_flow_nav.h"
+#include "bf1_detour_nav.h"
 #include "bf1_nav_router.h"
+#include "bf1_portals.h"
+#include "bf1_zone_map.h"
 #include "bf1_suppress.h"
 
 typedef HRESULT (WINAPI *PFN_DirectInput8Create)(HINSTANCE, DWORD, const IID *, LPVOID *, LPUNKNOWN);
@@ -138,6 +141,10 @@ static bool cb_nav_init(Bf1Addr query, Bf1Addr filter,
     return false;
   }
   bf1_nav_dump_maybe_capture(query);
+  Bf1Addr grid = bf1_hal_read_ptr(query);
+  if (grid) {
+    bf1_zone_sync_grid_async(grid, bf1_hal_read_u32(grid + 0x70u));
+  }
   return true;
 }
 
@@ -243,19 +250,35 @@ static DWORD WINAPI stats_watchdog_worker(LPVOID unused) {
     bf1_hpa_nav_get_stats(&hs);
     Bf1FlowNavStats fs;
     bf1_flow_nav_get_stats(&fs);
+    Bf1DetourNavStats ds;
+    bf1_detour_nav_get_stats(&ds);
+    Bf1PortalTable pt;
+    bf1_portals_get_snapshot(&pt);
+    Bf1ZoneStats zs;
+    bf1_zone_get_stats(&zs);
     int32_t active = bf1_perf_active_count();
     unsigned intact = bf1_hal_verify_hooks();
-    int64_t hpa_avg_us  = (hs.hits > 0) ? (hs.total_us / hs.hits) : 0;
-    int64_t flow_avg_us = (fs.hits > 0) ? (fs.total_us / fs.hits) : 0;
+    int64_t hpa_avg_us    = (hs.hits > 0) ? (hs.total_us / hs.hits) : 0;
+    int64_t flow_avg_us   = (fs.hits > 0) ? (fs.total_us / fs.hits) : 0;
+    int64_t detour_avg_us = (ds.hits > 0) ? (ds.total_us / ds.hits) : 0;
     hlog("stats mode=%s active=%d scan_skips=%d ray_hits=%d ray_misses=%d "
-         "hpa=%d/%lldus flow=%d(b=%d,c=%d)/%lldus suppress=0x%x hooks=%u",
+         "detour=%d(t=%d,r=%d,st=%d,in=%d,on=%d)/%lldus hpa=%d/%lldus flow=%d(b=%d,c=%d,dh=%d,ds=%d)/%lldus "
+         "portals=%u zones(in=%u,dr=%u,rf=%u,d=%d) suppress=0x%x hooks=%u",
          bf1_nav_mode_name(bf1_config_get()->nav_mode),
          active, pm.scan_skips, pm.ray_hits, pm.ray_misses,
+         ds.hits, ds.tile_count, ds.rally_hits, ds.steer_hits, ds.steer_indoor,
+         (int)ds.rally_active, (long long)detour_avg_us,
          hs.hits, (long long)hpa_avg_us,
-         fs.hits, fs.cache_builds, fs.cache_hits, (long long)flow_avg_us,
+         fs.hits, fs.cache_builds, fs.cache_hits, fs.disk_hits, fs.disk_saves, (long long)flow_avg_us,
+         pt.count, zs.indoor_nodes, zs.doorway_nodes, zs.roof_nodes, (int)zs.loaded_from_disk,
          bf1_suppress_get_mask(), intact);
   }
   return 0;
+}
+
+static void on_portals_changed(void) {
+  bf1_flow_nav_invalidate_cache();
+  bf1_zone_invalidate();
 }
 
 static DWORD WINAPI hal_attach_worker(LPVOID arg) {
@@ -282,6 +305,9 @@ static DWORD WINAPI hal_attach_worker(LPVOID arg) {
 
   bf1_perf_init(&cfg);
   bf1_nav_dump_init(&cfg);
+  bf1_portals_init(&cfg);
+  bf1_zone_init(&cfg);
+  bf1_portals_set_on_change(on_portals_changed);
   bf1_nav_router_init(&cfg);
   bf1_suppress_init(&cfg);
 
@@ -314,6 +340,7 @@ static DWORD WINAPI hal_attach_worker(LPVOID arg) {
     hlog("bf1_pro_bot mod_hooks installed=%d intact=%u", (int)ok, bf1_hal_verify_hooks());
     if (ok) {
       bf1_perf_start_worker();
+      bf1_portals_start_editor();
       HANDLE wth = CreateThread(NULL, 0, stats_watchdog_worker, NULL, 0, NULL);
       if (wth) CloseHandle(wth);
     }
@@ -354,6 +381,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     init_proxy();
   } else if (reason == DLL_PROCESS_DETACH) {
     bf1_ai_on_detach();
+    bf1_portals_shutdown();
+    bf1_zone_shutdown();
     bf1_perf_shutdown();
     bf1_nav_router_shutdown();
     bf1_hal_shutdown();

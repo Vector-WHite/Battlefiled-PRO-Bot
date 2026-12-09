@@ -8,6 +8,7 @@ static bool g_cfg_init = false;
 
 const char *bf1_nav_mode_name(Bf1NavMode mode) {
   switch (mode) {
+    case BF1_NAV_MODE_DETOUR:    return "detour";
     case BF1_NAV_MODE_HYBRID:    return "hybrid";
     case BF1_NAV_MODE_HPA:       return "hpa";
     case BF1_NAV_MODE_FLOWFIELD: return "flowfield";
@@ -28,7 +29,9 @@ void bf1_config_defaults(Bf1ProBotConfig *cfg) {
   cfg->hpa_nav_smoothing       = true;
   cfg->hpa_nav_crowd_spread    = true;
   cfg->flow_fallback_to_hpa    = true;
+  cfg->flow_disk_cache         = true;
   cfg->dump_navgrid            = false;
+  cfg->enable_portal_editor    = true;
 
   cfg->suppress_all            = false;
   cfg->suppress_combat_scan    = false;
@@ -60,11 +63,15 @@ bool bf1_config_load_ini(Bf1ProBotConfig *cfg, const wchar_t *ini_path) {
   cfg->hpa_nav_smoothing    = GetPrivateProfileIntW(L"navigation", L"hpa_nav_smoothing", 1, ini_path) != 0;
   cfg->hpa_nav_crowd_spread = GetPrivateProfileIntW(L"navigation", L"hpa_nav_crowd_spread", 1, ini_path) != 0;
   cfg->flow_fallback_to_hpa = GetPrivateProfileIntW(L"navigation", L"flow_fallback_to_hpa", 1, ini_path) != 0;
+  cfg->flow_disk_cache      = GetPrivateProfileIntW(L"navigation", L"flow_disk_cache", 1, ini_path) != 0;
   cfg->dump_navgrid         = GetPrivateProfileIntW(L"navigation", L"dump_navgrid", 0, ini_path) != 0;
+  cfg->enable_portal_editor = GetPrivateProfileIntW(L"portals",    L"enable_portal_editor", 1, ini_path) != 0;
 
   wchar_t mode_buf[32];
   GetPrivateProfileStringW(L"navigation", L"nav_mode", L"", mode_buf, 32, ini_path);
-  if (_wcsicmp(mode_buf, L"hybrid") == 0) {
+  if (_wcsicmp(mode_buf, L"detour") == 0 || _wcsicmp(mode_buf, L"navmesh") == 0) {
+    cfg->nav_mode = BF1_NAV_MODE_DETOUR;
+  } else if (_wcsicmp(mode_buf, L"hybrid") == 0) {
     cfg->nav_mode = BF1_NAV_MODE_HYBRID;
   } else if (_wcsicmp(mode_buf, L"flowfield") == 0 || _wcsicmp(mode_buf, L"flow") == 0) {
     cfg->nav_mode = BF1_NAV_MODE_FLOWFIELD;

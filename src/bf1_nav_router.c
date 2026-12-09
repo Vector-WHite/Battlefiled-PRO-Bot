@@ -3,7 +3,11 @@
 #include <string.h>
 #include <stdlib.h>
 #include "bf1_nav_router.h"
+#include "bf1_detour_nav.h"
+#include "bf1_hal.h"
 #include "hpa_nav_core.h"
+
+enum { BF1_NAV_TICK_BUDGET_US = 3500 }; /* Max 3.5ms/tick for sync HPA* solves to prevent capture spikes */
 
 static volatile LONG g_nav_mode           = BF1_NAV_MODE_HYBRID;
 static bool          g_flow_fallback_hpa  = true;
@@ -11,7 +15,36 @@ static bool          g_hpa_smoothing      = true;
 static volatile LONG g_hybrid_flow_served = 0;
 static volatile LONG g_hybrid_hpa_served  = 0;
 
+static _Thread_local uint64_t g_budget_tick     = ~(uint64_t)0;
+static _Thread_local int64_t  g_budget_spent_us = 0;
+static _Thread_local int32_t  g_budget_solves   = 0;
+
+static bool hpa_try_with_budget(Bf1Addr query, int32_t *out_state) {
+  uint64_t tick = bf1_hal_tick();
+  if (tick != g_budget_tick) {
+    g_budget_tick     = tick;
+    g_budget_spent_us = 0;
+    g_budget_solves   = 0;
+  }
+  /* Guarantee at least 1 solve per tick; defer excess sector-flip bursts to next 30Hz tick */
+  if (g_budget_solves > 0 && g_budget_spent_us >= BF1_NAV_TICK_BUDGET_US) {
+    if (out_state) *out_state = 0; /* native "in progress" — resume cleanly next tick */
+    return true;
+  }
+  LARGE_INTEGER t0, t1, freq;
+  QueryPerformanceCounter(&t0);
+  bool solved = bf1_hpa_nav_try_step(query, out_state);
+  QueryPerformanceCounter(&t1);
+  QueryPerformanceFrequency(&freq);
+  if (freq.QuadPart > 0) {
+    g_budget_spent_us += (t1.QuadPart - t0.QuadPart) * 1000000LL / freq.QuadPart;
+  }
+  g_budget_solves++;
+  return solved;
+}
+
 void bf1_nav_router_init(const Bf1ProBotConfig *cfg) {
+  bf1_detour_nav_init(cfg);
   bf1_flow_nav_init(cfg);
   bf1_hpa_nav_init(cfg);
   if (cfg) {
@@ -26,6 +59,7 @@ void bf1_nav_router_init(const Bf1ProBotConfig *cfg) {
 }
 
 void bf1_nav_router_shutdown(void) {
+  bf1_detour_nav_shutdown();
   bf1_flow_nav_shutdown();
   bf1_hpa_nav_shutdown();
 }
@@ -42,32 +76,40 @@ bool bf1_nav_router_try_step(Bf1Addr query, Bf1NavIntent intent, int32_t *out_st
   Bf1NavMode mode = bf1_nav_router_get_mode();
   if (mode == BF1_NAV_MODE_NATIVE) return false;
 
+  if (mode == BF1_NAV_MODE_DETOUR || bf1_detour_nav_is_rally_active()) {
+    if (bf1_detour_nav_try_step(query, out_state)) return true;
+    if (mode == BF1_NAV_MODE_DETOUR) {
+      return hpa_try_with_budget(query, out_state);
+    }
+  }
+
   if (mode == BF1_NAV_MODE_HPA) {
-    return bf1_hpa_nav_try_step(query, out_state);
+    return hpa_try_with_budget(query, out_state);
   }
 
   if (mode == BF1_NAV_MODE_FLOWFIELD) {
     if (bf1_flow_nav_try_step(query, out_state)) return true;
-    if (g_flow_fallback_hpa && bf1_hpa_nav_try_step(query, out_state)) return true;
+    if (g_flow_fallback_hpa && hpa_try_with_budget(query, out_state)) return true;
     return false;
   }
 
   /* BF1_NAV_MODE_HYBRID:
-   * - Macro infantry objective movement -> Flow Field primary, HPA* fallback
-   * - Micro-tactical / vehicle intents  -> HPA* direct */
+   * - Macro infantry objective movement -> Flow Field primary (async build, ~10us hit),
+   *                                        budgeted HPA* fallback while building / indoors
+   * - Micro-tactical / vehicle intents  -> Budgeted HPA* direct */
   if (intent == BF1_NAV_INTENT_MACRO_OBJECTIVE) {
     if (bf1_flow_nav_try_step(query, out_state)) {
       InterlockedIncrement(&g_hybrid_flow_served);
       return true;
     }
-    if (bf1_hpa_nav_try_step(query, out_state)) {
+    if (hpa_try_with_budget(query, out_state)) {
       InterlockedIncrement(&g_hybrid_hpa_served);
       return true;
     }
     return false;
   }
 
-  if (bf1_hpa_nav_try_step(query, out_state)) {
+  if (hpa_try_with_budget(query, out_state)) {
     InterlockedIncrement(&g_hybrid_hpa_served);
     return true;
   }

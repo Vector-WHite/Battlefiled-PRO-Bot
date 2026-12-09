@@ -198,7 +198,20 @@ typedef struct {
   uint32_t fn_veh_air;
   uint32_t fn_veh_ground;
   uint32_t fn_fixed_kind;
+  uint32_t fn_move_steer;
 } Bf1ModOffsets;
+
+/* Exact 20-byte movement command layout passed to upstream FUN_180082420 (v0.3) */
+typedef struct {
+  float   throttle; /* +0x00 -> EIAThrottle (0xe5a74ae0) */
+  float   strafe;   /* +0x04 -> EIAStrafe   (0x403a2bdf) */
+  float   yaw;      /* +0x08 -> EntryInputState +0x4f0 (-atan2f(dx, dz)) */
+  float   pitch;    /* +0x0c -> EntryInputState +0x4f4 */
+  uint8_t fire;     /* +0x10 -> fire analog */
+  uint8_t aim;      /* +0x11 -> aim analog  */
+  uint8_t jump;     /* +0x12 -> jump bool   (0x3cb210df) */
+  uint8_t sprint;   /* +0x13 -> sprint bool (0x3ff1a9ca) */
+} Bf1MoveCmd;
 
 #ifdef __cplusplus
 }

@@ -1,7 +1,10 @@
 build/
+maps/
 *.o
 *.a
 *.dll
 *.exe
 *.log
 *.pdb
+*.obj
+*.navmesh

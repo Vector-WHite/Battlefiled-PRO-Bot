@@ -13,7 +13,8 @@ typedef enum {
   BF1_NAV_MODE_NATIVE    = 0, /* Vanilla 2.5D 8-dir A* */
   BF1_NAV_MODE_HPA       = 1, /* Hierarchical HPA* + String-Pulling */
   BF1_NAV_MODE_FLOWFIELD = 2, /* Cached 2.5D Multi-Goal Flow Field */
-  BF1_NAV_MODE_HYBRID    = 3  /* Flow Field core (macro) + HPA* (micro/vehicle/fallback) */
+  BF1_NAV_MODE_HYBRID    = 3, /* Flow Field core (macro) + HPA* (micro/vehicle/fallback) */
+  BF1_NAV_MODE_DETOUR    = 4  /* High-precision 0.16m Recast/Detour .navmesh (fallback to HPA*) */
 } Bf1NavMode;
 
 typedef struct {
@@ -30,7 +31,11 @@ typedef struct {
   bool       hpa_nav_smoothing;
   bool       hpa_nav_crowd_spread;
   bool       flow_fallback_to_hpa;
+  bool       flow_disk_cache;
   bool       dump_navgrid;
+
+  /* [portals] — in-game F7/F8/F9/F10 indoor/outdoor doorway editor */
+  bool       enable_portal_editor;
 
   /* [suppress] — disable specific upstream bf1bot.dll behaviors for isolated testing */
   bool       suppress_all;

@@ -29,15 +29,26 @@ try {
         New-Item -ItemType Directory -Path $outDir | Out-Null
     }
 
+    $Gxx = Join-Path $toolDir "g++.exe"
     $cflags = @('-O2', '-Wall', '-Wextra', '-Werror', '-Wno-cast-function-type', '-Iinclude')
+    $cxxflags = @('-O2', '-std=c++17', '-fno-exceptions', '-fno-rtti', '-fno-threadsafe-statics', '-Iinclude', '-Ithird_party\recastnavigation\Detour\Include')
 
-    # 1. Compile all core & foundation modules into libbf1probot.a
-    $modules = @('bf1_hal', 'bf1_hook_engine', 'bf1_config', 'bf1_perf_lod', 'bf1_nav_dump', 'bf1_hpa_nav', 'bf1_flow_nav', 'bf1_nav_router', 'bf1_suppress')
+    # 1. Compile all core & foundation C modules + Detour C++ runtime into libbf1probot.a
+    $modules = @('bf1_hal', 'bf1_hook_engine', 'bf1_config', 'bf1_perf_lod', 'bf1_nav_dump', 'bf1_portals', 'bf1_zone_map', 'bf1_hpa_nav', 'bf1_flow_nav', 'bf1_nav_router', 'bf1_suppress')
     $objs = @()
     foreach ($m in $modules) {
         $obj = "$outDir\$m.o"
         & $Gcc @cflags -c "src\$m.c" -o $obj
         if ($LASTEXITCODE -ne 0) { throw "compile src\$m.c failed" }
+        $objs += $obj
+    }
+    $detourSrcs = @(Get-ChildItem "third_party\recastnavigation\Detour\Source\*.cpp" | ForEach-Object { $_.FullName })
+    $detourSrcs += (Resolve-Path "src\bf1_detour_nav.cpp").Path
+    foreach ($ds in $detourSrcs) {
+        $base = [System.IO.Path]::GetFileNameWithoutExtension($ds)
+        $obj = "$outDir\$base.o"
+        & $Gxx @cxxflags -c $ds -o $obj
+        if ($LASTEXITCODE -ne 0) { throw "compile $ds failed" }
         $objs += $obj
     }
     $libPath = "$outDir\libbf1probot.a"
@@ -48,6 +59,11 @@ try {
     & $Gcc @cflags -shared -static -static-libgcc '-mcrtdll=ucrtbase' `
         -o $Out src\dinput8_proxy.c $libPath dinput8.def
     if ($LASTEXITCODE -ne 0) { throw "link dinput8.dll failed" }
+
+    # 2b. Build standalone offline precompute CLI tool
+    $cliExe = "$outDir\bf1_offline_precompute.exe"
+    & $Gcc @cflags -municode -static -static-libgcc -o $cliExe tools\bf1_offline_precompute.c $libPath
+    if ($LASTEXITCODE -ne 0) { throw "compile $cliExe failed" }
 
     # 3. Verify imports & exports
     $pe = & $objdump -p $Out
