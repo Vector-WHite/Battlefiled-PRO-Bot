@@ -1629,7 +1629,7 @@ typedef struct {
   unsigned long long stall_ms;
   unsigned char phase;      /* 0 idle, 1 reversing, 2 following native steering */
   bool tracking_contact;
-  float turn, spd0, spd1, dist2;
+  float turn, spd0, spd1, dist2, pivot_dir;
   EscapeFeedback escapes;
 } VehicleRecovery;
 static VehicleRecovery vehicle_recovery[256];
@@ -1836,6 +1836,8 @@ static void remember_wall_retry(BYTE *record,unsigned bot,const CrewSnapshot *hu
 /* Return an effective timestamp for this exit decision only. A repeated route
    query must never buy another window while native progress stays unchanged. */
 static uint64_t route_exit_stamp_calc(const BYTE *record, uint64_t progress, uint64_t now, unsigned limit) {
+  /* Ground vehicle drivers must NEVER abandon their vehicle due to route age timeout. */
+  if (limit >= 0x400u) return now;
   const Addr offset=(Addr)record-(repair_mod+0x522d10);
   if (offset>=256u*0xf30 || offset%0xf30 || now<progress || now-progress<=limit) return progress;
   Addr entity;
@@ -2267,12 +2269,217 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
     *s=(VehicleRecovery){.world=world,.key=vehicle,.generation=generation,.assignment=assignment};
   }
   if (!world || !vehicle) return drive_pair(throttle,steer);
+  /* Driver must NEVER abandon the vehicle: keep native bailout flags/timers permanently suppressed */
+  uint64_t tick;
+  memcpy(&tick,(const void *)(repair_mod+MOD_TICK),sizeof(tick));
+  r[0xdc4]=0;
+  *(uint64_t *)(r+0xd80)=tick;
+  *(uint64_t *)(r+0xd78)=tick;
+  *(float *)(r+0xc48)=0.0f;
+
   float speed;
   int routes, waypoint;
   memcpy(&speed,r+0xc3c,sizeof(speed));
   memcpy(&routes,r+0xc54,sizeof(routes));
   memcpy(&waypoint,r+0xc58,sizeof(waypoint));
-  uint64_t tick, native_escape_until;
+
+  /* Combined-arms self-repair hold: come to a complete stop first, then hold X (EIAStaticGadget) until full HP */
+  if (hpa_veh_repair_tick(bot, vehicle, (hull && hull->entity==vehicle) ? hull->pos : (SpotVec){0,0,0}, speed)) {
+    if (s->phase) recovery_end(s,bot,now,true);
+    s->stall_ms=0; s->move_at=0; s->tick_at=0;
+    return drive_pair(0.0f, 0.0f);
+  }
+
+  bool sampled=hull && hull->entity==vehicle && isfinite(hull->pos.x) &&
+               isfinite(hull->pos.y) && isfinite(hull->pos.z);
+
+  /* 1. Multi-stage relentless unstuck maneuver: runs EVEN WHEN routes==0 (e.g. trapped in a crater/trench!)
+        Uses long committed reverse arcs (3.2-4.2s, up to 7.5m) so heavy tanks actually rotate nose away
+        from the obstacle, followed by a 2.6-3.2s forward bypass arc that drives PAST the obstacle
+        instead of turning right back into it! */
+  if (sampled && !r[0xc97] && s->until) {
+    SpotVec pos=hull->pos;
+    *(uint64_t *)(r+0xc80)=0;
+    r[0xec0]=0;
+    s->last_pos=pos;
+    s->dist2=distance_xz2(pos,s->obstruction);
+    s->last_sample_tick=tick;
+    if (isfinite(speed)) s->spd1=speed;
+    unsigned stage=(s->attempt>0) ? ((s->attempt-1)%5) : 0;
+    /* Phase 1 exits early only after clearing 7.5m (56.25); Phase 2 exits early after clearing 9.0m (81.0) */
+    float clear_d2=(s->phase==1) ? 56.25f : 81.0f;
+    if (s->dist2<clear_d2 && now<s->until) {
+      if (stage==0) return s->phase==1 ? drive_pair(-1.0f, s->turn) : drive_pair(1.0f, -0.35f*s->turn);
+      if (stage==1) return s->phase==1 ? drive_pair(-1.0f, s->turn) : drive_pair(1.0f, -0.25f*s->turn);
+      if (stage==2) return s->phase==1 ? drive_pair(1.0f, 0.50f*s->turn) : drive_pair(-1.0f, -s->turn);
+      if (stage==3) return s->phase==1 ? drive_pair(0.22f, s->turn) : drive_pair(-1.0f, 0.0f);
+      return s->phase==1 ? drive_pair(-1.0f, s->turn) : drive_pair(1.0f, 0.0f);
+    }
+    if (s->phase==1) {
+      s->phase=2;
+      ULONGLONG p2_ms=(stage==0)?2600:(stage==1)?3000:(stage==2)?3400:(stage==3)?3600:3200;
+      s->until=now+p2_ms;
+      if (stage==2) return drive_pair(-1.0f, -s->turn);
+      if (stage==3) return drive_pair(-1.0f, 0.0f);
+      if (stage==4) return drive_pair(1.0f, 0.0f);
+      return drive_pair(1.0f, -0.35f*s->turn);
+    }
+    recovery_end(s,bot,now,false);
+    s->cooldown_until=now+600;
+    s->stall_ms=0; s->move_at=0; s->tick_at=0;
+  }
+
+  /* Smooth Pure-Pursuit Tank Chassis Controller + Relentless Multi-Stage Unstuck:
+     Replaces the stock driver's reverse-oscillation + 0.15 micro-braking when following a route. */
+  if (sampled && !r[0xc97] && routes>0 && waypoint>=0 && waypoint<routes) {
+    SpotVec pos=hull->pos;
+    /* Clear native reverse/escape oscillation timers so stock logic never fights Pure-Pursuit */
+    *(uint64_t *)(r+0xc80)=0;
+    r[0xec0]=0;
+
+    /* 2. Auto-advance waypoints within 6.5m and select a 12m Pure-Pursuit lookahead point */
+    const float *wps=(const float *)(r+0x3c);
+    while (waypoint+1<routes) {
+      float dx=wps[waypoint*3]-pos.x, dz=wps[waypoint*3+2]-pos.z;
+      if (dx*dx+dz*dz < 6.5f*6.5f) waypoint++;
+      else break;
+    }
+    memcpy(r+0xc58,&waypoint,sizeof(waypoint));
+
+    int look=waypoint;
+    while (look+1<routes) {
+      float dx=wps[look*3]-pos.x, dz=wps[look*3+2]-pos.z;
+      if (dx*dx+dz*dz >= 12.0f*12.0f) break;
+      look++;
+    }
+    float tx=wps[look*3], tz=wps[look*3+2];
+    float dx=tx-pos.x, dz=tz-pos.z;
+    float dist2=dx*dx+dz*dz;
+
+    /* 3. Compute damped PD steering + smooth forward throttle (no reversing on normal turns!) */
+    float hull_yaw=*(const float *)(r+0xc98);
+    float yaw_rate=*(const float *)(r+0xc9c);
+    if (!isfinite(hull_yaw)) hull_yaw=0.0f;
+    if (!isfinite(yaw_rate)) yaw_rate=0.0f;
+    float target_yaw=-atan2f(dx, dz);
+    float err=target_yaw-hull_yaw;
+    while (err>3.14159265f) err-=6.28318530f;
+    while (err<-3.14159265f) err+=6.28318530f;
+    float aerr=fabsf(err);
+
+    float out_steer=err*1.45f - yaw_rate*0.22f;
+    if (out_steer>1.0f) out_steer=1.0f;
+    else if (out_steer<-1.0f) out_steer=-1.0f;
+
+    float out_throt;
+    bool retreating=hpa_veh_is_retreating(vehicle);
+    if (look==routes-1 && dist2<16.0f) {
+      out_throt=0.0f;
+      out_steer=0.0f;
+      s->pivot_dir=0.0f;
+    } else if (retreating && aerr>1.85f) {
+      /* Retreating with rear target behind us: reverse straight back keeping front armor to enemy! */
+      float rev_err=(target_yaw+3.14159265f)-hull_yaw;
+      while (rev_err>3.14159265f) rev_err-=6.28318530f;
+      while (rev_err<-3.14159265f) rev_err+=6.28318530f;
+      out_throt=-0.85f;
+      out_steer=-rev_err*0.90f;
+      if (out_steer>0.70f) out_steer=0.70f;
+      else if (out_steer<-0.70f) out_steer=-0.70f;
+      s->pivot_dir=0.0f;
+    } else if (aerr<0.45f) {
+      out_throt=1.0f;
+      s->pivot_dir=0.0f;
+    } else if (aerr<1.25f && s->pivot_dir==0.0f) {
+      out_throt=0.55f + 0.45f*(1.25f-aerr)/0.80f;
+    } else if (s->pivot_dir!=0.0f && aerr<0.70f) {
+      s->pivot_dir=0.0f;
+      out_throt=0.80f;
+    } else {
+      /* Sharp turn (>72 deg): lock committed pivot direction so err near +-pi NEVER flips left-right! */
+      if (s->pivot_dir==0.0f) s->pivot_dir=(err>=0.0f) ? 1.0f : -1.0f;
+      out_throt=0.18f;
+      out_steer=s->pivot_dir;
+    }
+
+    /* 4. Relentless physical stuck detection: escalate through 5 unstuck stages without ever giving up */
+    if (fabsf(out_throt)>=0.15f && now>=s->cooldown_until) {
+      ULONGLONG dt=s->tick_at ? (now-s->tick_at) : 33;
+      if (dt>250) dt=250;
+      s->tick_at=now;
+      if (!s->move_at) { s->move_from=pos; s->move_at=now; }
+      float moved2=distance_xz2(pos,s->move_from);
+      if (moved2>=1.44f) {
+        s->move_from=pos; s->move_at=now; s->stall_ms=0;
+      } else {
+        s->stall_ms+=dt;
+        if (s->stall_ms>=1800 || (now-s->move_at>=2000)) {
+          if (s->attempt && distance_xz2(pos,s->obstruction)>36.0f) s->attempt=0;
+          ++s->attempt;
+          unsigned stage=(s->attempt-1)%5;
+          /* Flip full-lock steering every attempt; clear route every 6th attempt to force fresh HPA* detour */
+          s->turn=(s->attempt&1) ? (out_steer>=0.0f ? -1.0f : 1.0f) : (out_steer>=0.0f ? 1.0f : -1.0f);
+          if (s->attempt%6==0) {
+            int zero=0;
+            memcpy(r+0xc54,&zero,sizeof(zero));
+            memcpy(r+0xc58,&zero,sizeof(zero));
+          }
+          s->obstruction=s->last_pos=pos;
+          s->start_tick=tick; s->last_sample_tick=tick;
+          s->spd0=s->spd1=speed; s->dist2=0;
+          s->last=now; s->phase=1;
+          ULONGLONG p1_ms=(stage==0)?3200:(stage==1)?3800:(stage==2)?2400:(stage==3)?2600:4200;
+          s->until=now+p1_ms;
+          s->stall_ms=0; s->move_from=pos; s->move_at=now;
+          repair_metric(R2_UNSTUCK);
+          if (stage==2) return drive_pair(1.0f, 0.50f*s->turn);
+          if (stage==3) return drive_pair(0.22f, s->turn);
+          return drive_pair(-1.0f, s->turn);
+        }
+      }
+    } else {
+      s->stall_ms=0; s->move_at=0; s->tick_at=0;
+    }
+    return drive_pair(out_throt, out_steer);
+  }
+
+  /* Crater/trench fallback: if no route could snap (routes==0) and not parked at objective (!r[0xc97]),
+     never give up! If immobilized for 2.5s, trigger relentless 5-stage unstuck to climb out of the crater. */
+  if (sampled && !r[0xc97] && now>=s->cooldown_until) {
+    SpotVec pos=hull->pos;
+    ULONGLONG dt=s->tick_at ? (now-s->tick_at) : 33;
+    if (dt>250) dt=250;
+    s->tick_at=now;
+    if (!s->move_at) { s->move_from=pos; s->move_at=now; }
+    if (distance_xz2(pos,s->move_from)>=1.44f) {
+      s->move_from=pos; s->move_at=now; s->stall_ms=0;
+    } else {
+      s->stall_ms+=dt;
+      if (s->stall_ms>=2500 || (now-s->move_at>=2800)) {
+        if (s->attempt && distance_xz2(pos,s->obstruction)>36.0f) s->attempt=0;
+        ++s->attempt;
+        unsigned stage=(s->attempt-1)%5;
+        s->turn=(s->attempt&1) ? -1.0f : 1.0f;
+        s->obstruction=s->last_pos=pos;
+        s->start_tick=tick; s->last_sample_tick=tick;
+        s->spd0=s->spd1=speed; s->dist2=0;
+        s->last=now; s->phase=1;
+        ULONGLONG p1_ms=(stage==0)?3200:(stage==1)?3800:(stage==2)?2400:(stage==3)?2600:4200;
+        s->until=now+p1_ms;
+        s->stall_ms=0; s->move_from=pos; s->move_at=now;
+        repair_metric(R2_UNSTUCK);
+        if (stage==2) return drive_pair(1.0f, 0.50f*s->turn);
+        if (stage==3) return drive_pair(0.22f, s->turn);
+        return drive_pair(-1.0f, s->turn);
+      }
+    }
+  }
+
+  return drive_pair(throttle, steer);
+}
+
+#if 0
+  uint64_t native_escape_until;
   memcpy(&tick,(const void *)(repair_mod+MOD_TICK),sizeof(tick));
   if ((s->tracking_contact || !r[0xc95]) && *(const uint64_t *)(r+0xc78)==tick+4)
     remember_route_contact(r,bot,hull,tick,routes>1 && waypoint>=0 && waypoint<routes,s);
@@ -2368,6 +2575,7 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
   repair_metric(R2_UNSTUCK);
   return drive_pair(-0.95f,s->turn);
 }
+#endif
 
 typedef struct {
   uint32_t team;
@@ -2811,9 +3019,15 @@ static GameplayHook pro_support_gate = {
 
 static bool path_step_active;
 static bool bot_hunt_active;
+static bool veh_hpa_active;
 static GameplayHook bot_hunt_hook = {
   0xe6c96,5,1,"\xe8\x45\xa4\xf2\xff",R2_VENEER(bot_hunt_path),(Addr)bot_path_start,{0xe6c9b},{0}
 };
+static GameplayHook veh_hpa_hooks[] = {
+  {0xb26bb,5,1,"\xe8\x20\xea\xf5\xff",R2_VENEER(bot_hunt_path),(Addr)hpa_veh_path_start,{0xb26c0},{0}},
+  {0xfa50b,5,1,"\xe8\xd0\x7b\xf1\xff",R2_VENEER(p1_call),(Addr)hpa_veh_path_step,{0xfa510},{0}}
+};
+#define VEH_HPA_NHOOK (sizeof(veh_hpa_hooks)/sizeof(*veh_hpa_hooks))
 static bool defender_relief_active;
 static GameplayHook defender_relief_hook = {
   0xd0e49,5,1,"\xe8\x32\xa6\xfc\xff",R2_VENEER(p1_call),(Addr)defender_relief_goal,{0xd0e4e},{0}
@@ -3332,6 +3546,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
   if (bot_respawn_mask) gameplay_watchdog(bot_respawn_hooks,BOT_RESPAWN_NHOOK,bot_respawn_mask,"bot_respawn");
   if (path_step_active) gameplay_watchdog(&path_step_hook,1,1,"infantry_path_budget");
   if (bot_hunt_active) gameplay_watchdog(&bot_hunt_hook,1,1,"bot_hunt");
+  if (veh_hpa_active) gameplay_watchdog(veh_hpa_hooks,VEH_HPA_NHOOK,1,"veh_hpa_nav");
   if (foot_recovery_active) gameplay_watchdog(foot_recovery_hooks,FOOT_RECOVERY_NHOOK,1,"infantry_recovery");
   if (defender_relief_active) gameplay_watchdog(&defender_relief_hook,1,1,"defender_relief");
   if (sight_mask) gameplay_watchdog(sight_hooks,SIGHT_NHOOK,sight_mask,"combat_sight");
@@ -3916,6 +4131,22 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
   plog("bot_hunt installed=%d pro_only=0 range_m=35 pro_range_m=50 duration_ms=%u cooldown_ms=%u",
        (int)bot_hunt_active,HUNT_DURATION_MS,HUNT_COOLDOWN_MS);
   spot_install(m);
+  hpa_veh_tactics_enabled=GetPrivateProfileIntW(L"vehicles",L"enable_veh_frontline_tactics",1,g_tweakpath)==1;
+  unsigned rhp=GetPrivateProfileIntW(L"vehicles",L"veh_retreat_hp_pct",45,g_tweakpath);
+  if (rhp>=10 && rhp<=85) hpa_veh_retreat_hp_pct=(float)rhp/100.0f;
+  unsigned fhp=GetPrivateProfileIntW(L"vehicles",L"veh_resume_hp_pct",95,g_tweakpath);
+  if (fhp>=50 && fhp<=100) hpa_veh_resume_hp_pct=(float)fhp/100.0f;
+  unsigned esc=GetPrivateProfileIntW(L"vehicles",L"veh_min_escort_allies",3,g_tweakpath);
+  if (esc<=12) hpa_veh_min_escort=(int)esc;
+  unsigned fdist=GetPrivateProfileIntW(L"vehicles",L"veh_frontline_max_dist",55,g_tweakpath);
+  if (fdist>=20 && fdist<=200) hpa_veh_front_max_dist=(float)fdist;
+  if (hpa_nav_enabled) {
+    veh_hpa_active=gameplay_install((Addr)m,1,veh_hpa_hooks,VEH_HPA_NHOOK,"veh_hpa_nav");
+    plog("veh_hpa_nav installed=%d tactics=%d retreat_hp=%.0f%% resume_hp=%.0f%% min_escort=%d front_max=%.0fm",
+         (int)veh_hpa_active,(int)hpa_veh_tactics_enabled,
+         hpa_veh_retreat_hp_pct*100.0f,hpa_veh_resume_hp_pct*100.0f,
+         hpa_veh_min_escort,hpa_veh_front_max_dist);
+  }
   vehicle_install(m);
   if (repair_unstuck &&
       (!spot_bytes((Addr)m+0x92370,"\x4d\x8b\xf8\x4c\x89\x45\xb0",7) ||

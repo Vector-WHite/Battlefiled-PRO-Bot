@@ -1,103 +1,66 @@
-# Battlefield PRO Bot
+# BF1 Pro Bot
 
-基于上游 Hook 框架 **`bf1_bot-Optimize-0.5.21`** 打造的《战地 1》离线 Bot 全面增强插件（增量覆盖包），覆盖底层寻路、精英 AI 战斗与战术机动、团队协同、智能避障、大兵团性能优化以及战局回放可视化。
+完全独立的 Battlefield 1 Bot AI 底座工程（HAL + 钩子引擎 + 多 Bot 性能 LOD/射线缓存 + HPA\* 分层寻路 + NavGrid 导出），零旧项目源码/脚本耦合，可直接独立开发与建仓。
 
-> 本仓库仅提供增量覆盖文件与一键构建脚本，不重新分发原版 Hook 项目与游戏本体文件。
+## 目录结构
 
----
+```text
+bf1_pro_bot/
+├── include/
+│   ├── bf1_hal_types.h      # 基础类型、EIA 动作哈希、快照结构体、ModOffsets
+│   ├── bf1_engine_rva.h     # 跨版本不变的 bf1.exe 原生函数/单例/VTable/TypeInfo RVA
+│   ├── bf1_hook_engine.h    # x64 rel32 中继钩子引擎
+│   ├── bf1_hal.h            # 统一 C 接口抽象与事件回调表 Bf1HookCallbacks
+│   ├── bf1_config.h         # bf1_pro_bot.ini 配置接口
+│   ├── bf1_perf_lod.h       # 后台士兵快照 + 3 档自适应 LOD + 4096 槽分片射线缓存
+│   ├── bf1_nav_dump.h       # 后台一次性 NavGrid 导出（BF1NDMP1）
+│   ├── bf1_hpa_nav.h        # HPA* 分层寻路集成接口与动态热力图 API
+│   └── hpa_nav_core.h       # 纯 C11 HPA* + 2.5D String-Pulling + Clearance 寻路核心
+├── src/
+│   ├── bf1_hook_engine.c    # 中继钩子实现（原子安装、看门狗校验、卸载恢复）
+│   ├── bf1_hal.c            # HAL 实现与 v0.3 / mod2 版本自动识别
+│   ├── bf1_config.c         # INI 配置加载
+│   ├── bf1_perf_lod.c       # 多 Bot 性能底座（全部通过 bf1_hal 交互）
+│   ├── bf1_nav_dump.c       # 后台 NavGrid 导出
+│   ├── bf1_hpa_nav.c        # HPA* 异步索引构建与 0x120e0 求解接入
+│   └── dinput8_proxy.c      # 独立 dinput8.dll 入口与 bf1_ai_on_attach/detach 扩展点
+├── docs/
+│   └── INTERFACE_REFERENCE.md  # 反编译全量接口清单
+├── tests/
+│   └── test_hal_abstraction.c  # HAL / 钩子 / 射线缓存 / HPA* 单元测试
+├── bf1_pro_bot.ini          # 默认运行配置模板
+├── dinput8.def
+├── build.ps1
+└── .gitignore
+```
 
-## 核心功能一览
+## 构建与测试
 
-### 1. 精英 AI（Pro Bots）系统
-- 每局自动在双方阵营中抽取一定比例的精英 Bot（带有 `-pro-` 专属名称前缀，支持常规与高强度压测两种档位）；
-- 全面增强精英 Bot 的目标锁定、转向跟枪、反应速度、点射与开镜控制、投掷物与支援技能响应，带来更接近真人的对抗压迫感。
-
-### 2. 主动战术机动与侧翼包抄
-- **主动搜敌追击**：步兵在推进途中会主动接敌并追击近距离落单目标，而非机械直奔据点；
-- **精英深度绕后**：精英 Bot 会根据实时敌我分布自动选择防守薄弱侧翼实施绕后穿插，从侧后方切入目标点；
-- **多通道分流推进**：普通 Bot 自动分散至左、中、右多条进攻路线并在据点周边自然散开，打破原版全队排成一列送头的僵硬感。
-
-### 3. 全面重置的底层寻路系统
-- **分层高速寻路**：引入全新的分层导航图架构，在后台线程自动完成建图，彻底解决大地图跨图寻路爆预算导致的原地罚站问题；
-- **室内外无缝衔接**：支持室外主网格与室内精细子网格同时常驻内存，完整适配门洞、楼梯、翻越与动态障碍过滤，多入口建筑自动挑选最近合法入口；
-- **路径平滑与防卡高墙**：对行进路线进行平滑拉直，消除机械锯齿走位，并避免 Bot 试图强行翻越物理上无法爬上的高台石墙。
-
-### 4. 经验路线学习与玩家引导
-- **实走与交火强化**：自动记录 Bot 实际顺畅通过且成功打响有效交火的通道并提升通行偏好，越打越顺畅；
-- **玩家高价值路线学习**：本地玩家走过的侧翼与穿插路线会被标记为高价值走廊，友军 Bot 会主动顺着你开辟的路线跟进；
-- **无效绕路抑制**：自动识别并抑制长时间无交火的边缘发呆绕路，减少兵力无效空转。
-
-### 5. 智能局部避障与卡死恢复
-- 步兵遇阻后支持渐进式多角度绕行与同侧贴墙记忆，消除原地左右抽搐；
-- 狭窄通道与门口支持友军自动错身让行；
-- 保留极端卡死状态下的安全重部署兜底，确保战线持续运转。
-
-### 6. 团队协同与对局规则增强
-- 增强医疗兵与支援兵的主动补给、救援与弹药箱投放响应；
-- 支持己方据点受压时的动态防守增援调度；
-- 支持玩家优先载具座位权、载具兵种占用配额、阵营武器与兵种配装权重控制，以及自定义重生节奏。
-
-### 7. 大兵团（128～253 人）多核性能优化
-- 引入自适应距离索敌分频、空间射线结果缓存与后台异步士兵状态快照，大幅降低百人以上大战场的模拟主线程开销；
-- 支持多核调度配置，显著缓解满员大战场下的模拟帧率掉帧与尖峰卡顿。
-
-### 8. 战场态势分析与可视化回放（可选）
-- 内置实时战场态势统计，可识别双方防线、进攻主力位置与方向、高烈度交火区、HOT 危险热区与经验走廊；
-- 附带独立回放生成工具（`overlay/tools/hpa_nav_replay.py`），开启调试日志后可将整局寻路与战线推移导出为交互式 HTML5 回放页面。
-
----
-
-## 安装与构建（3 步开玩）
-
-### 前置准备
-1. 下载原版 Hook 项目 **`bf1_bot-Optimize-0.5.21`** 并解压到本地；
-2. 准备编译环境：
-   - [MSYS2](https://www.msys2.org/)（安装 `mingw-w64-ucrt-x86_64-gcc`）
-   - Python 3（已加入系统 `PATH`）
-
-### 一键覆盖并构建
-在本仓库目录下打开 PowerShell 执行：
+依赖：MSYS2 `ucrt64` `gcc`（默认 `C:\msys64\ucrt64\bin\gcc.exe`）。
 
 ```powershell
-# 覆盖到原版 Hook 项目并自动构建 dinput8.dll
-powershell -ExecutionPolicy Bypass -File .\apply_and_build.ps1 -HookDir "原版Hook项目路径"
-
-# 或加上 -GameDir 直接部署到战地 1 游戏根目录
-powershell -ExecutionPolicy Bypass -File .\apply_and_build.ps1 -HookDir "原版Hook项目路径" -GameDir "战地1游戏根目录"
+# 编译 build\dinput8.dll 与静态库 build\libbf1probot.a，并运行全部单元测试
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
 ```
 
-> 也可以手动将 `overlay/` 目录下的文件夹直接复制到原版 Hook 项目根目录覆盖，再运行原项目的 `proxy\build.ps1` 进行构建。
+产物校验：
+- `build\dinput8.dll`：仅依赖 `KERNEL32.dll` 与 `ucrtbase.dll`，完整导出 `@1..@6`。
+- `build\libbf1probot.a`：包含 HAL + 钩子 + 性能底座 + HPA\* 寻路的可复用静态库。
 
-### 一键还原
-首次覆盖时脚本会自动备份原版文件，随时可还原至未修改状态：
+## 挂载上层新 AI 模块
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\apply_and_build.ps1 -HookDir "原版Hook项目路径" -Restore
+无需修改 `dinput8_proxy.c`，在自己的模块中实现以下两个弱符号入口即可自动接入生命周期，并通过 `bf1_hal.h` / `bf1_perf_lod.h` / `bf1_hpa_nav.h` 读写快照、热力图与引擎接口：
+
+```c
+#include "bf1_hal.h"
+#include "bf1_perf_lod.h"
+#include "bf1_hpa_nav.h"
+
+void bf1_ai_on_attach(void) {
+  // HAL、后台快照线程与 HPA* 寻路底座已就绪
+}
+
+void bf1_ai_on_detach(void) {
+  // 进程退出清理
+}
 ```
-
----
-
-## 常用配置开关（`bf1bot_tweaks.ini`）
-
-所有核心增强功能均已默认开启，开发者调试导出默认关闭（不占用额外磁盘空间）。如需按需开关，可在游戏目录的 `bf1bot_tweaks.ini` `[performance]` 段中调整：
-
-```ini
-[performance]
-enable_multibot_lod=1       ; 多 Bot 性能优化
-prefer_vcache_or_pcores=all ; 大战场建议设为 all 释放全部 CPU 核心
-enable_hpa_nav=1            ; 启用新版分层寻路（0=回退原版）
-hpa_nav_smoothing=1         ; 启用路径平滑
-hpa_nav_crowd_spread=1      ; 启用友军拥挤分流
-hpa_nav_trail=1             ; 启用经验走廊与玩家路线学习
-hpa_nav_hot=1               ; 启用战场态势与热区统计
-enable_foot_avoidance=1     ; 启用步兵局部避障
-hpa_nav_trace=0             ; 开发者调试：设为 1 导出回放轨迹日志
-dump_navgrid=0              ; 开发者调试：设为 1 导出地形网格数据
-```
-
----
-
-## 致谢
-
-- 上游 Hook 代理项目：`bf1_bot-Optimize-0.5.21`
-- 底层离线 Bot 模组：`BF1BOT_3779779 Pre-Alpha v0.3`

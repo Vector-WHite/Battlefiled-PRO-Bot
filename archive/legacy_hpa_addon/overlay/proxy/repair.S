@@ -424,11 +424,9 @@ begin unstick
     shr rax,32
     movd xmm10,eax
     restore
-    ucomiss xmm15,xmm3
-    jp 1f
-    jz 2f
-1:  jmp [rip+r2_unstick_slots+8]
-2:  jmp [rip+r2_unstick_slots+16]
+    /* Always skip the paranoid 0x9600e swept-hull probe (FUN_1800d8d50) that wipes routes
+       and causes forward-reverse oscillation on fences/craters/bushes; go straight to 0x960e5. */
+    jmp [rip+r2_unstick_slots+16]
 slots unstick,3
 
 /* RBP points to the three probe angles, R14 to the native driver record. */

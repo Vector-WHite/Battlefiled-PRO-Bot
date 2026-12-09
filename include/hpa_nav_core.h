@@ -127,12 +127,17 @@ typedef struct {
   float *chunk_danger_t[2];  /* [0]=Team 1 danger, [1]=Team 2 danger */
   float *chunk_crowd;        /* [num_chunks] >= 0.0f */
 
-  /* 8m Experience TrailGrid (verified traversable + effective combat path reinforcement) */
+  /* 8m Experience TrailGrid (infantry + vehicle separate live & non-decaying persistent pheromone maps) */
   int trail_step_cells;      /* NavGrid cells per trail cell (~8m) */
   int trail_w;
   int trail_h;
-  float *trail_weight[2];    /* [0]=Team 1, [1]=Team 2, range [-1.0, +2.0] */
-  float *chunk_trail[2];     /* [num_chunks] aggregated chunk trail bias [-1.0, +2.0] */
+  float *trail_weight[2];      /* [0]=Team 1, [1]=Team 2 infantry live, range [-1.0, +3.0] */
+  float *chunk_trail[2];       /* [num_chunks] infantry macro chunk trail bias [-1.0, +3.0] */
+  float *persist_trail[2];     /* [0]=Team 1, [1]=Team 2 infantry offline non-decaying accumulator */
+  float *veh_trail_weight[2];  /* [0]=Team 1, [1]=Team 2 vehicle live, range [-1.0, +3.0] */
+  float *veh_chunk_trail[2];   /* [num_chunks] vehicle macro chunk trail bias [-1.0, +3.0] */
+  float *veh_persist_trail[2]; /* [0]=Team 1, [1]=Team 2 vehicle offline non-decaying accumulator */
+  uint32_t persist_matches;    /* accumulated match count loaded/saved in hpa_trail_db/ */
 
   /* Map identity for cache/staleness checks */
   uint64_t map_hash;
@@ -201,6 +206,8 @@ typedef struct {
   void *edge_filter_ctx;
   /* Native dynamic exclusion cylinders (query + 0x68, matching FUN_180019440) */
   const uint8_t *filter_blob;
+  /* Native per-node vehicle passability mask (*(uint8_t **)(query + 0x68), nullable) */
+  const uint8_t *passable_mask;
 } HpaQueryParams;
 
 typedef struct {
@@ -551,6 +558,14 @@ static inline void hpa_index_free(HpaIndex *idx) {
   free(idx->trail_weight[1]);
   free(idx->chunk_trail[0]);
   free(idx->chunk_trail[1]);
+  free(idx->persist_trail[0]);
+  free(idx->persist_trail[1]);
+  free(idx->veh_trail_weight[0]);
+  free(idx->veh_trail_weight[1]);
+  free(idx->veh_chunk_trail[0]);
+  free(idx->veh_chunk_trail[1]);
+  free(idx->veh_persist_trail[0]);
+  free(idx->veh_persist_trail[1]);
   memset(idx, 0, sizeof(*idx));
 }
 
@@ -683,10 +698,22 @@ static inline bool hpa_index_build(HpaIndex *idx, const HpaGridView *grid, uint6
   idx->trail_weight[1] = (float *)calloc(trail_n, sizeof(float));
   idx->chunk_trail[0] = (float *)calloc((size_t)idx->num_chunks, sizeof(float));
   idx->chunk_trail[1] = (float *)calloc((size_t)idx->num_chunks, sizeof(float));
+  idx->persist_trail[0] = (float *)calloc(trail_n, sizeof(float));
+  idx->persist_trail[1] = (float *)calloc(trail_n, sizeof(float));
+  idx->veh_trail_weight[0] = (float *)calloc(trail_n, sizeof(float));
+  idx->veh_trail_weight[1] = (float *)calloc(trail_n, sizeof(float));
+  idx->veh_chunk_trail[0] = (float *)calloc((size_t)idx->num_chunks, sizeof(float));
+  idx->veh_chunk_trail[1] = (float *)calloc((size_t)idx->num_chunks, sizeof(float));
+  idx->veh_persist_trail[0] = (float *)calloc(trail_n, sizeof(float));
+  idx->veh_persist_trail[1] = (float *)calloc(trail_n, sizeof(float));
   if (!idx->node_cluster || !idx->clearance || !idx->chunk_danger ||
       !idx->chunk_danger_t[0] || !idx->chunk_danger_t[1] || !idx->chunk_crowd ||
       !idx->trail_weight[0] || !idx->trail_weight[1] ||
-      !idx->chunk_trail[0] || !idx->chunk_trail[1]) {
+      !idx->chunk_trail[0] || !idx->chunk_trail[1] ||
+      !idx->persist_trail[0] || !idx->persist_trail[1] ||
+      !idx->veh_trail_weight[0] || !idx->veh_trail_weight[1] ||
+      !idx->veh_chunk_trail[0] || !idx->veh_chunk_trail[1] ||
+      !idx->veh_persist_trail[0] || !idx->veh_persist_trail[1]) {
     hpa_index_free(idx);
     return false;
   }
@@ -716,6 +743,8 @@ static inline bool hpa_index_build(HpaIndex *idx, const HpaGridView *grid, uint6
             int32_t start = base + l;
             if (idx->node_cluster[start] != HPA_INVALID_CLUSTER) continue;
             if (!hpa_node_valid(grid, start, false)) continue;
+            /* Skip completely isolated dead nodes (no walk/climb edges) so vehicle grids don't waste 60k cluster IDs */
+            if (grid->walk_mask[start] == 0 && (!grid->climb_mask || grid->climb_mask[start] == 0)) continue;
             if (idx->num_clusters >= 65530) break;
 
             if (idx->num_clusters >= idx->cap_clusters) {
@@ -1039,7 +1068,7 @@ static inline bool hpa_index_build(HpaIndex *idx, const HpaGridView *grid, uint6
       stamp_loc[sidx] = loc_stamp;
       dist_loc[sidx] = 0.0f;
       clr_loc[sidx] = idx->clearance[snode / HPA_LAYERS];
-      climb_loc[sidx] = 0;
+      climb_loc[sidx] = (grid->node_flags[snode] & 2u) ? 2u : 0u;
 
       int hsz = 0;
       loc_heap[hsz++] = (HpaHeapItem){ snode, 0.0f };
@@ -1074,13 +1103,14 @@ static inline bool hpa_index_build(HpaIndex *idx, const HpaGridView *grid, uint6
           int vz = hpa_node_gz(grid, v) - z0;
           if (vx < 0 || vx >= (x1 - x0) || vz < 0 || vz >= (z1 - z0)) continue;
           int vidx = (vz * HPA_CHUNK_SIZE + vx) * HPA_LAYERS + (v % HPA_LAYERS);
-          float nd = dist_loc[uidx] + HPA_DCOST[d] * grid->cell_size;
+          bool v_forb = (grid->node_flags[v] & 2u) != 0;
+          float nd = dist_loc[uidx] + HPA_DCOST[d] * grid->cell_size + (v_forb ? (grid->cell_size * 12.0f) : 0.0f);
           if (stamp_loc[vidx] != loc_stamp || nd < dist_loc[vidx]) {
             stamp_loc[vidx] = loc_stamp;
             dist_loc[vidx] = nd;
             uint8_t vc = idx->clearance[v / HPA_LAYERS];
             clr_loc[vidx] = vc < clr_loc[uidx] ? vc : clr_loc[uidx];
-            climb_loc[vidx] = climb_loc[uidx];
+            climb_loc[vidx] = (uint8_t)(climb_loc[uidx] | (v_forb ? 2u : 0u));
             /* Push */
             int pi_h = hsz++;
             if (pi_h < HPA_MAX_CHUNK_NODES * 2) {
@@ -1110,7 +1140,7 @@ static inline bool hpa_index_build(HpaIndex *idx, const HpaGridView *grid, uint6
             dist_loc[vidx] = nd;
             uint8_t vc = idx->clearance[v / HPA_LAYERS];
             clr_loc[vidx] = vc < clr_loc[uidx] ? vc : clr_loc[uidx];
-            climb_loc[vidx] = 1;
+            climb_loc[vidx] = (uint8_t)(climb_loc[uidx] | 1u | ((grid->node_flags[v] & 2u) ? 2u : 0u));
             int pi_h = hsz++;
             if (pi_h < HPA_MAX_CHUNK_NODES * 2) {
               while (pi_h > 0) {
@@ -1170,7 +1200,7 @@ static inline bool hpa_index_build(HpaIndex *idx, const HpaGridView *grid, uint6
         int dz = hpa_node_gz(grid, dnode) - z0;
         int didx = (dz * HPA_CHUNK_SIZE + dx) * HPA_LAYERS + (dnode % HPA_LAYERS);
         if (stamp_loc[didx] == loc_stamp) {
-          uint8_t efl = climb_loc[didx] ? 2u : 0u;
+          uint8_t efl = ((climb_loc[didx] & 1u) ? 2u : 0u) | ((climb_loc[didx] & 2u) ? 4u : 0u);
           hpa_push_raw_edge(&raw_edges, &raw_n, &raw_cap,
                             (HpaRawEdge){ src_p, dst_p, dist_loc[didx], ch, clr_loc[didx], efl });
         }
@@ -1274,6 +1304,8 @@ static inline int hpa_trace_25d_los(const HpaIndex *idx, int32_t a, int32_t b,
 
     int32_t nxt = hpa_walk_neighbor(g, cur, best_d, qp->avoid_forbidden);
     if (nxt < 0) return 0;
+    if (qp->passable_mask && qp->passable_mask[nxt] == 0) return 0;
+    if ((g->node_flags[cur] & 2u) == 0 && (g->node_flags[nxt] & 2u) != 0) return 0;
     if (!hpa_edge_allowed(g, qp, cur, nxt)) return 0;
     if (qp->vehicle_mode && nxt != b && idx->clearance[nxt / HPA_LAYERS] < 2) return 0;
     if (qp->cost_2d && qp->cost_2d[nxt / HPA_LAYERS] > 80) return 0;
@@ -1415,9 +1447,15 @@ static inline int hpa_local_astar(const HpaIndex *idx, HpaScratch *sc,
     float ug = us->g;
 
     /* 8-direction walk neighbors */
+    bool u_forb = (g->node_flags[u] & 2u) != 0;
+    bool eff_avoid = qp->avoid_forbidden && !u_forb;
     for (int d = 0; d < 8; ++d) {
-      int32_t v = hpa_walk_neighbor(g, u, d, qp->avoid_forbidden);
+      int32_t v = hpa_walk_neighbor(g, u, d, eff_avoid);
       if (v < 0) continue;
+      if (qp->passable_mask && qp->passable_mask[v] == 0) continue;
+      bool v_forb = (g->node_flags[v] & 2u) != 0;
+      /* Swimming soldiers cannot step straight up steep riverbanks (>0.75m) out of water */
+      if (u_forb && !v_forb && (g->node_y[v] - g->node_y[u]) > 0.75f) continue;
       int vx = hpa_node_gx(g, v), vz = hpa_node_gz(g, v);
       if (use_corridor) {
         int vch = hpa_chunk_id(idx, vx, vz);
@@ -1426,24 +1464,49 @@ static inline int hpa_local_astar(const HpaIndex *idx, HpaScratch *sc,
       if (!hpa_edge_allowed(g, qp, u, v)) continue;
 
       float step_cost = HPA_DCOST[d] * g->cell_size;
-      if (qp->enable_trail && (qp->team == 1 || qp->team == 2) && idx->trail_weight[qp->team - 1]) {
-        int ttx = vx / idx->trail_step_cells;
-        int ttz = vz / idx->trail_step_cells;
-        float tw = idx->trail_weight[qp->team - 1][ttz * idx->trail_w + ttx];
-        if (tw > 0.0f) {
-          float bonus = tw * 0.175f;
-          if (bonus > 0.35f) bonus = 0.35f;
-          step_cost *= (1.0f - bonus); /* down to 0.65x for verified combat-effective corridors */
-        } else if (tw < 0.0f) {
-          float pen = (-tw) * 0.45f;
-          if (pen > 0.45f) pen = 0.45f;
-          step_cost *= (1.0f + pen);   /* up to 1.45x for instant-death/stuck traps */
+      if (v_forb) step_cost += g->cell_size * 8.0f; /* Strongly prefer bridges/dry land over swimming */
+      if (qp->vehicle_mode) {
+        /* Vehicle slope handling: hard-reject cliffs (>1.45m up), heavily penalize steep slopes/trenches (>0.90m) */
+        float vdy = g->node_y[v] - g->node_y[u];
+        if (vdy > 1.45f || vdy < -2.00f) continue;
+        if (vdy > 0.90f || vdy < -1.30f) step_cost += g->cell_size * 5.0f;
+        /* Graduated wide-corridor preference: avoid narrow alleys (<4m), prefer wide roads (>=6m) */
+        uint8_t cl = idx->clearance[v / HPA_LAYERS];
+        if (cl < 2 && v != goals[0]) step_cost += g->cell_size * 8.0f;
+        else if (cl == 2) step_cost += g->cell_size * 1.2f;
+        else if (cl >= 3) step_cost *= 0.80f;
+        /* Smooth steering turn penalty (discourage sharp 90-135 deg corners for heavy tanks) */
+        if (us->parent >= 0) {
+          int pdx = hpa_node_gx(g, u) - hpa_node_gx(g, us->parent);
+          int pdz = hpa_node_gz(g, u) - hpa_node_gz(g, us->parent);
+          int ndx = vx - hpa_node_gx(g, u);
+          int ndz = vz - hpa_node_gz(g, u);
+          if (ndx != pdx || ndz != pdz) {
+            int dot = pdx * ndx + pdz * ndz;
+            if (dot < 0) step_cost += g->cell_size * 2.4f;
+            else if (dot == 0) step_cost += g->cell_size * 1.2f;
+            else step_cost += g->cell_size * 0.35f;
+          }
         }
       }
-      if (qp->vehicle_mode) {
-        uint8_t cl = idx->clearance[v / HPA_LAYERS];
-        if (cl < 2 && v != goals[0]) step_cost += g->cell_size * 4.0f;
-        else if (cl == 2) step_cost += g->cell_size * 0.5f;
+      /* Apply 8m pheromone TrailGrid bias (separate infantry & vehicle maps, stronger positive pull [0.50x, 1.45x]) */
+      if (qp->enable_trail && (qp->team == 1 || qp->team == 2)) {
+        const float *tmap = qp->vehicle_mode ? idx->veh_trail_weight[qp->team - 1]
+                                             : idx->trail_weight[qp->team - 1];
+        if (tmap) {
+          int ttx = vx / idx->trail_step_cells;
+          int ttz = vz / idx->trail_step_cells;
+          float tw = tmap[ttz * idx->trail_w + ttx];
+          if (tw > 0.0f) {
+            float bonus = tw * 0.22f;
+            if (bonus > 0.50f) bonus = 0.50f;
+            step_cost *= (1.0f - bonus); /* down to 0.50x for strongly proven objective/combat routes */
+          } else if (tw < 0.0f) {
+            float pen = (-tw) * 0.45f;
+            if (pen > 0.45f) pen = 0.45f;
+            step_cost *= (1.0f + pen);   /* up to 1.45x for dead-end/idle traps */
+          }
+        }
       }
       if (qp->cost_2d) step_cost += (float)qp->cost_2d[v / HPA_LAYERS] * qp->cost_scale * g->cell_size;
       if (qp->cost_3d) step_cost += (float)qp->cost_3d[v] * qp->cost_scale * g->cell_size;
@@ -1459,8 +1522,8 @@ static inline int hpa_local_astar(const HpaIndex *idx, HpaScratch *sc,
       }
     }
 
-    /* 4-direction climb neighbors (infantry only) */
-    if (!qp->vehicle_mode && g->climb_mask && g->climb_mask[u]) {
+    /* 4-direction climb neighbors (infantry only; never vault out of water/forbidden cells) */
+    if (!qp->vehicle_mode && !u_forb && g->climb_mask && g->climb_mask[u]) {
       for (int ci = 0; ci < 4; ++ci) {
         int32_t v = hpa_climb_neighbor(g, u, ci, qp->avoid_forbidden);
         if (v < 0) continue;
@@ -1544,7 +1607,14 @@ static inline bool hpa_find_path(const HpaIndex *idx, HpaScratch *sc,
                                  int32_t *out_path, HpaQueryStats *stats) {
   memset(stats, 0, sizeof(*stats));
   const HpaGridView *g = &idx->grid;
-  if (!hpa_node_valid(g, start_node, qp->avoid_forbidden) || num_goals <= 0) {
+  bool start_in_forbid = (start_node >= 0 && start_node < g->total_nodes &&
+                          (g->node_flags[start_node] & 1u) != 0 &&
+                          (g->node_flags[start_node] & 2u) != 0);
+  if (!hpa_node_valid(g, start_node, qp->avoid_forbidden && !start_in_forbid) || num_goals <= 0) {
+    stats->fail_reason = 1;
+    return false;
+  }
+  if (qp->passable_mask && qp->passable_mask[start_node] == 0) {
     stats->fail_reason = 1;
     return false;
   }
@@ -1630,6 +1700,9 @@ static inline bool hpa_find_path(const HpaIndex *idx, HpaScratch *sc,
     uint32_t ps = idx->clusters[gcl].portal_start;
     uint16_t pc = idx->clusters[gcl].portal_count;
     for (uint16_t k = 0; k < pc; ++k) {
+      int32_t gpn = idx->portals[ps + k].node_id;
+      if (qp->passable_mask && qp->passable_mask[gpn] == 0) continue;
+      if (qp->avoid_forbidden && !start_in_forbid && (g->node_flags[gpn] & 2u) != 0) continue;
       if (sc->p_goal_mark[ps + k] != sc->p_goal_stamp) {
         sc->p_goal_mark[ps + k] = sc->p_goal_stamp;
         ngp++;
@@ -1651,6 +1724,8 @@ static inline bool hpa_find_path(const HpaIndex *idx, HpaScratch *sc,
   for (uint16_t k = 0; k < s_pc; ++k) {
     uint32_t pid = s_ps + k;
     int32_t pn = idx->portals[pid].node_id;
+    if (qp->passable_mask && qp->passable_mask[pn] == 0) continue;
+    if (qp->avoid_forbidden && !start_in_forbid && (g->node_flags[pn] & 2u) != 0) continue;
     int px = hpa_node_gx(g, pn), pz = hpa_node_gz(g, pn);
     float d0 = hpa_octile_h(sx, sz, px, pz, g->cell_size);
     /* For multi-goal (e.g. indoor-outdoor doorway sets), use exact Dijkstra (h=0)
@@ -1687,8 +1762,16 @@ static inline bool hpa_find_path(const HpaIndex *idx, HpaScratch *sc,
     for (uint16_t ei = 0; ei < ec; ++ei) {
       const HpaPortalEdge *e = &idx->edges[es + ei];
       if (qp->vehicle_mode && (e->flags & 2u)) continue; /* no climbs/special links for vehicles */
+      if (qp->avoid_forbidden && !start_in_forbid && (e->flags & 4u)) continue; /* avoid water/forbidden */
+      uint32_t v = e->to_portal;
+      int32_t vn = idx->portals[v].node_id;
+      if (qp->passable_mask && qp->passable_mask[vn] == 0) continue;
+      if (qp->avoid_forbidden && !start_in_forbid && (g->node_flags[vn] & 2u) != 0) continue;
       float ecost = e->cost;
+      if (e->flags & 4u) ecost *= 4.0f; /* strongly penalize water/forbidden crossings even when escaping */
       if (qp->vehicle_mode && e->min_clearance < 2) ecost *= 3.5f;
+      if (qp->cost_2d) ecost *= (1.0f + (float)qp->cost_2d[vn / HPA_LAYERS] * qp->cost_scale);
+      if (qp->cost_3d) ecost *= (1.0f + (float)qp->cost_3d[vn] * qp->cost_scale);
       /* Macro tactical HOT zone & crowd heatmap cost (team-aware danger + crowd avoidance) */
       float d_heat = idx->chunk_danger[e->chunk_id];
       if (qp->team == 1 && idx->chunk_danger_t[0]) d_heat += idx->chunk_danger_t[0][e->chunk_id];
@@ -1696,28 +1779,30 @@ static inline bool hpa_find_path(const HpaIndex *idx, HpaScratch *sc,
       float tac = d_heat * qp->danger_weight +
                   idx->chunk_crowd[e->chunk_id] * qp->crowd_weight;
       if (tac > 0.0f) ecost *= (1.0f + tac);
-      /* Macro experience trail bias (bounded [0.75x, 1.35x] -> favors proven corridors without backtracking) */
-      if (qp->enable_trail && (qp->team == 1 || qp->team == 2) && idx->chunk_trail[qp->team - 1]) {
-        float ctw = idx->chunk_trail[qp->team - 1][e->chunk_id];
-        if (ctw > 0.0f) {
-          float b = ctw * 0.125f;
-          if (b > 0.25f) b = 0.25f;
-          ecost *= (1.0f - b);
-        } else if (ctw < 0.0f) {
-          float p = (-ctw) * 0.35f;
-          if (p > 0.35f) p = 0.35f;
-          ecost *= (1.0f + p);
+      /* Macro experience trail bias (separate infantry & vehicle maps, stronger positive pull [0.62x, 1.35x]) */
+      if (qp->enable_trail && (qp->team == 1 || qp->team == 2)) {
+        const float *cmap = qp->vehicle_mode ? idx->veh_chunk_trail[qp->team - 1]
+                                             : idx->chunk_trail[qp->team - 1];
+        if (cmap) {
+          float ctw = cmap[e->chunk_id];
+          if (ctw > 0.0f) {
+            float b = ctw * 0.16f;
+            if (b > 0.38f) b = 0.38f;
+            ecost *= (1.0f - b);
+          } else if (ctw < 0.0f) {
+            float p = (-ctw) * 0.35f;
+            if (p > 0.35f) p = 0.35f;
+            ecost *= (1.0f + p);
+          }
         }
       }
 
-      uint32_t v = e->to_portal;
       float ng = ug + ecost;
       if (sc->p_stamp[v] != sc->p_cur_stamp || (!sc->p_closed[v] && ng < sc->p_g[v])) {
         sc->p_stamp[v] = sc->p_cur_stamp;
         sc->p_g[v] = ng;
         sc->p_parent[v] = (int32_t)u;
         sc->p_closed[v] = 0;
-        int32_t vn = idx->portals[v].node_id;
         float hv = (num_goals == 1) ? hpa_octile_h(hpa_node_gx(g, vn), hpa_node_gz(g, vn), gx, gz, g->cell_size) : 0.0f;
         hpa_heap_push(sc, (int32_t)v, ng + hv);
       }
